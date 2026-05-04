@@ -1,0 +1,271 @@
+// ============================================================
+// Esquema Prisma — Sistema de Reservas Multitenant
+// Base de datos: PostgreSQL
+// Estrategia multitenant: Columna discriminadora (tenantId)
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// -------------------------------------------------------
+// Enum: Estado de la reserva
+// Ciclo de vida: CREADA → PENDIENTE_CONFIRMACION → CONFIRMADA
+//                      → CANCELADA | NO_SHOW | COMPLETADA
+// -------------------------------------------------------
+enum EstadoReserva {
+  CREADA
+  PENDIENTE_CONFIRMACION
+  CONFIRMADA
+  CANCELADA
+  NO_SHOW
+  COMPLETADA
+}
+
+// -------------------------------------------------------
+// Enum: Estado de un registro en la lista de espera
+// -------------------------------------------------------
+enum EstadoEspera {
+  ESPERANDO
+  NOTIFICADO    // Se le ofreció el lugar, esperando confirmación
+  CONFIRMADO    // Confirmó dentro del tiempo límite
+  EXPIRADO      // No confirmó en 5 minutos → pasa al siguiente
+  CANCELADO
+}
+
+// -------------------------------------------------------
+// Enum: Política de cobro por sucursal
+// -------------------------------------------------------
+enum PoliticaCobro {
+  SIN_GARANTIA      // Sin depósito previo
+  GARANTIA_TARJETA  // Preautorización de tarjeta de crédito
+}
+
+// -------------------------------------------------------
+// Enum: Rol de usuario dentro del sistema
+// -------------------------------------------------------
+enum RolUsuario {
+  ADMIN    // Administrador del tenant: ve todas las sucursales
+  GERENTE  // Gerente de sucursal: puede cambiar política de cobro
+  HOST     // Host: crea y gestiona reservas de su sucursal
+}
+
+// -------------------------------------------------------
+// Tabla: tenants
+// Representa cada cadena de restaurantes (empresa)
+// -------------------------------------------------------
+model Tenant {
+  id         String      @id @default(uuid())
+  nombre     String      @unique
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
+
+  // Relaciones
+  sucursales Sucursal[]
+  usuarios   Usuario[]
+  reservas   Reserva[]
+  listaEspera ListaEspera[]
+  auditoria  Auditoria[]
+
+  @@map("tenants")
+}
+
+// -------------------------------------------------------
+// Tabla: sucursales
+// Cada sucursal pertenece a un tenant y tiene su política
+// de cobro configurable por el gerente
+// -------------------------------------------------------
+model Sucursal {
+  id             String         @id @default(uuid())
+  tenantId       String
+  nombre         String
+  direccion      String
+  politicaCobro  PoliticaCobro  @default(SIN_GARANTIA)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  // Relaciones
+  tenant         Tenant         @relation(fields: [tenantId], references: [id])
+  franjas        FranjaHoraria[]
+  usuarios       Usuario[]
+  reservas       Reserva[]
+  listaEspera    ListaEspera[]
+
+  // Índice compuesto para filtrado rápido por tenant
+  @@index([tenantId])
+  @@map("sucursales")
+}
+
+// -------------------------------------------------------
+// Tabla: franjas_horarias
+// Cada franja define un bloque de tiempo con capacidad
+// (ej: 18:00-19:00 → 12 mesas, 18 sillas)
+// -------------------------------------------------------
+model FranjaHoraria {
+  id          String    @id @default(uuid())
+  sucursalId  String
+  horaInicio  String    // Formato HH:MM (ej: "18:00")
+  horaFin     String    // Formato HH:MM (ej: "19:00")
+  diaSemana   Int       // 0=Domingo, 1=Lunes, ..., 6=Sábado
+  capacidad   Int       // Número máximo de sillas disponibles
+
+  // Relaciones
+  sucursal    Sucursal  @relation(fields: [sucursalId], references: [id])
+  reservas    Reserva[]
+  listaEspera ListaEspera[]
+
+  // Índice para buscar franjas por sucursal rápidamente
+  @@index([sucursalId])
+  @@map("franjas_horarias")
+}
+
+// -------------------------------------------------------
+// Tabla: reservas
+// Core del sistema. Tiene constraint de anti-overbooking
+// a nivel de aplicación + constraint a nivel DB (trigger)
+// La idempotencia se garantiza con la columna idempotencyKey
+// -------------------------------------------------------
+model Reserva {
+  id              String        @id @default(uuid())
+  tenantId        String
+  sucursalId      String
+  franjaId        String
+  idempotencyKey  String?       @unique  // X-Idempotency-Key del header HTTP
+  numSillas       Int           // Número de sillas que ocupa la reserva
+  estado          EstadoReserva @default(CREADA)
+
+  // Datos del cliente
+  clienteNombre   String
+  clienteEmail    String
+  clienteTelefono String?
+
+  // Metadatos de auditoría inline
+  creadoPor       String?       // ID del usuario que creó la reserva
+  ipOrigen        String?       // IP desde donde se hizo la reserva
+
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  // Relaciones
+  tenant          Tenant        @relation(fields: [tenantId], references: [id])
+  sucursal        Sucursal      @relation(fields: [sucursalId], references: [id])
+  franja          FranjaHoraria @relation(fields: [franjaId], references: [id])
+
+  // ----------------------------------------------------------------
+  // ÍNDICES — Justificación:
+  // 1. idx_reservas_tenant_sucursal_franja: Las consultas más frecuentes
+  //    filtran por tenant + sucursal + franja para verificar capacidad.
+  //    Este índice compuesto evita full table scans en esa operación crítica.
+  // 2. idx_reservas_estado: Filtrar reservas por estado (CONFIRMADA, etc.)
+  //    es común para reportes y el cálculo de capacidad disponible.
+  // ----------------------------------------------------------------
+  @@index([tenantId, sucursalId, franjaId], name: "idx_reservas_tenant_sucursal_franja")
+  @@index([estado], name: "idx_reservas_estado")
+  @@map("reservas")
+}
+
+// -------------------------------------------------------
+// Tabla: lista_espera
+// Cuando la franja está llena, el cliente entra aquí.
+// La posición determina el orden de atención.
+// Al liberarse capacidad, el primero en espera pasa a
+// PENDIENTE_CONFIRMACION por 5 minutos.
+// -------------------------------------------------------
+model ListaEspera {
+  id              String       @id @default(uuid())
+  tenantId        String
+  sucursalId      String
+  franjaId        String
+  posicion        Int          // Posición en la cola (1 = primero)
+  estado          EstadoEspera @default(ESPERANDO)
+  numSillas       Int
+
+  // Datos del cliente en espera
+  clienteNombre   String
+  clienteEmail    String
+  clienteTelefono String?
+
+  // Tiempo límite para confirmar (se setea cuando se notifica)
+  notificadoAt    DateTime?
+  expiraAt        DateTime?
+
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  // Relaciones
+  tenant          Tenant       @relation(fields: [tenantId], references: [id])
+  sucursal        Sucursal     @relation(fields: [sucursalId], references: [id])
+  franja          FranjaHoraria @relation(fields: [franjaId], references: [id])
+
+  // ----------------------------------------------------------------
+  // ÍNDICE — Justificación:
+  // idx_lista_espera_franja_posicion: El sistema necesita frecuentemente
+  // obtener el "primero de la lista" para una franja específica.
+  // Este índice compuesto hace que esa consulta sea O(log n) en vez de O(n).
+  // ----------------------------------------------------------------
+  @@index([franjaId, posicion], name: "idx_lista_espera_franja_posicion")
+  @@index([tenantId, sucursalId, franjaId], name: "idx_lista_espera_tenant_sucursal_franja")
+  @@map("lista_espera")
+}
+
+// -------------------------------------------------------
+// Tabla: auditoria
+// Registro inmutable de todos los cambios del sistema.
+// El campo diff almacena el antes/después en formato JSONB.
+// Disparado por el EventEmitter en cada cambio de estado.
+// -------------------------------------------------------
+model Auditoria {
+  id          String    @id @default(uuid())
+  tenantId    String
+  entidad     String    // Nombre de la tabla afectada (ej: "reservas")
+  entidadId   String    // ID del registro afectado
+  accion      String    // CREATE, UPDATE, DELETE, CONFIRMAR, etc.
+  usuario     String?   // ID o nombre del usuario que realizó la acción
+  ip          String?   // IP de origen
+  diff        Json?     // Objeto JSON con { antes: {...}, despues: {...} }
+  createdAt   DateTime  @default(now())
+
+  // Relación
+  tenant      Tenant    @relation(fields: [tenantId], references: [id])
+
+  // ----------------------------------------------------------------
+  // ÍNDICE — Justificación:
+  // idx_auditoria_tenant_fecha: Las consultas de auditoría siempre
+  // filtran por tenant (seguridad multitenant) y ordenan/filtran por
+  // fecha. Este índice compuesto hace eficiente esa consulta típica.
+  // ----------------------------------------------------------------
+  @@index([tenantId, createdAt], name: "idx_auditoria_tenant_fecha")
+  @@index([entidad, entidadId], name: "idx_auditoria_entidad")
+  @@map("auditoria")
+}
+
+// -------------------------------------------------------
+// Tabla: usuarios
+// Usuarios del sistema de backoffice (no clientes finales)
+// El tenantId asegura el aislamiento entre empresas.
+// -------------------------------------------------------
+model Usuario {
+  id           String     @id @default(uuid())
+  tenantId     String
+  sucursalId   String?    // null si es ADMIN (ve todas las sucursales)
+  nombre       String
+  email        String
+  passwordHash String     // Hash bcrypt de la contraseña
+  rol          RolUsuario @default(HOST)
+  activo       Boolean    @default(true)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+
+  // Relaciones
+  tenant       Tenant     @relation(fields: [tenantId], references: [id])
+  sucursal     Sucursal?  @relation(fields: [sucursalId], references: [id])
+
+  // Email único por tenant (dos tenants pueden tener el mismo email)
+  @@unique([tenantId, email])
+  @@index([tenantId])
+  @@map("usuarios")
+}
